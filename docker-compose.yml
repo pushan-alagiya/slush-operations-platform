@@ -1,0 +1,132 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: slush-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-slush}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-slush_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-slush_ops}
+    ports:
+      - "${POSTGRES_PORT:-5434}:5432"
+    volumes:
+      - slush_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-slush} -d ${POSTGRES_DB:-slush_ops}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    mem_limit: 2048m
+
+  api:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/node-service.Dockerfile
+      args:
+        APP_FILTER: "@slush/api"
+        APP_DIR: "apps/api"
+    container_name: slush-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-slush}:${POSTGRES_PASSWORD:-slush_dev_password}@postgres:5432/${POSTGRES_DB:-slush_ops}
+      API_PORT: 4200
+      JWT_SECRET: ${JWT_SECRET}
+      QR_SIGNING_SECRET: ${QR_SIGNING_SECRET}
+      AI_SERVICE_URL: http://ai-service:8100
+    ports:
+      - "${API_PORT:-4200}:4200"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:4200/api/v1/health >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 768m
+
+  mcp-server:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/node-service.Dockerfile
+      args:
+        APP_FILTER: "@slush/mcp-server"
+        APP_DIR: "apps/mcp-server"
+    container_name: slush-mcp-server
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_started
+    environment:
+      MCP_PORT: 4300
+      OAUTH_ISSUER: ${OAUTH_ISSUER:-http://localhost:4200}
+      MCP_RESOURCE_URL: ${MCP_RESOURCE_URL:-http://localhost:4300/mcp}
+      OPERATIONS_API_URL: http://api:4200/api/v1
+    ports:
+      - "${MCP_PORT:-4300}:4300"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:4300/health >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 384m
+
+  ai-service:
+    build:
+      context: apps/ai-service
+      dockerfile: Dockerfile
+    container_name: slush-ai-service
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-slush}:${POSTGRES_PASSWORD:-slush_dev_password}@postgres:5432/${POSTGRES_DB:-slush_ops}
+      OPERATIONS_API_URL: http://api:4200/api/v1
+    ports:
+      - "${AI_PORT:-8100}:8100"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8100/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 1536m
+
+  web:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/web.Dockerfile
+    container_name: slush-web
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_started
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4200/api/v1}
+    ports:
+      - "${WEB_PORT:-3100}:3100"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3100/api/health >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 512m
+
+  worker:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/node-service.Dockerfile
+      args:
+        APP_FILTER: "@slush/worker-outbox"
+        APP_DIR: "workers/outbox"
+    container_name: slush-worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-slush}:${POSTGRES_PASSWORD:-slush_dev_password}@postgres:5432/${POSTGRES_DB:-slush_ops}
+    mem_limit: 512m
+
+volumes:
+  slush_pgdata:

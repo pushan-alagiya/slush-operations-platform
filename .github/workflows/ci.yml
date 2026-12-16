@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-ts-and-api:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: slush
+          POSTGRES_PASSWORD: slush_dev_password
+          POSTGRES_DB: slush_ops
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd="pg_isready -U slush -d slush_ops"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql://slush:slush_dev_password@localhost:5434/slush_ops
+      JWT_SECRET: ci-test-jwt-secret-change-in-production-32chars
+      QR_SIGNING_SECRET: ci-test-qr-secret-change-in-production
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile || pnpm install
+
+      - name: Run DB migrations and deterministic seed
+        run: |
+          pnpm db:migrate
+          pnpm db:seed
+
+      - name: Typecheck & build monorepo
+        run: |
+          pnpm typecheck
+          pnpm build
+
+      - name: Run API integration & concurrency tests
+        run: pnpm --filter @slush/api test
+
+  verify-ai-service:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: slush
+          POSTGRES_PASSWORD: slush_dev_password
+          POSTGRES_DB: slush_ops
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd="pg_isready -U slush -d slush_ops"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql://slush:slush_dev_password@localhost:5434/slush_ops
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Migrate & seed Postgres for RAG ACL tests
+        run: |
+          pnpm install
+          pnpm db:migrate
+          pnpm db:seed
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python deps & run pytest
+        working-directory: apps/ai-service
+        run: |
+          pip install -r requirements.txt pytest
+          python -m pytest -v
+
+  docker-build:
+    runs-on: ubuntu-latest
+    needs: [verify-ts-and-api, verify-ai-service]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker Compose images
+        run: docker compose build
